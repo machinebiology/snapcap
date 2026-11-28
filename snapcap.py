@@ -5,13 +5,20 @@ import datetime
 import io
 import tomllib
 import tkinter as tk
+import subprocess
 import win32clipboard
 from ctypes import wintypes
 from pathlib import Path
 
 from PIL import Image, ImageEnhance, ImageGrab, ImageTk
+from win32com.shell import shell, shellcon
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.toml"
+
+TOAST_BG = "#1e1e1e"
+TOAST_FG = "#ffffff"
+ICON_HOVER_BG = "#3a3a3a"
+ICON_SIZE = 18
 
 
 def load_config():
@@ -157,34 +164,97 @@ def copy_to_clipboard(image):
         win32clipboard.CloseClipboard()
 
 
+def move_to_recycle_bin(path):
+    """Send a file to the Windows Recycle Bin (so the delete can be undone)."""
+    flags = (shellcon.FOF_ALLOWUNDO | shellcon.FOF_NOCONFIRMATION
+             | shellcon.FOF_SILENT | shellcon.FOF_NOERRORUI)
+    result, aborted = shell.SHFileOperation(
+        (0, shellcon.FO_DELETE, os.path.abspath(path), None, flags, None, None)
+    )
+    if result != 0 or aborted:
+        raise OSError(f"SHFileOperation failed with code {result:#x}")
+
+
+def open_containing_folder(path):
+    """Open the file's folder in Explorer with the file selected."""
+    subprocess.Popen(f'explorer /select,"{os.path.normpath(path)}"')
+
+
+def _draw_folder_icon(canvas):
+    canvas.create_polygon(2, 4, 7, 4, 9, 6, 16, 6, 16, 15, 2, 15,
+                          outline=TOAST_FG, fill="")
+
+
+def _draw_trash_icon(canvas):
+    canvas.create_line(3, 5, 16, 5, fill=TOAST_FG)                # lid
+    canvas.create_line(7, 5, 7, 3, 11, 3, 11, 5, fill=TOAST_FG)   # handle
+    canvas.create_line(4, 5, 5, 15, 13, 15, 14, 5, fill=TOAST_FG)  # body
+    canvas.create_line(7, 8, 7, 13, fill=TOAST_FG)
+    canvas.create_line(11, 8, 11, 13, fill=TOAST_FG)
+
+
+def _draw_close_icon(canvas):
+    canvas.create_line(4, 4, 15, 15, fill=TOAST_FG)
+    canvas.create_line(14, 4, 3, 15, fill=TOAST_FG)
+
+
+def _make_icon_button(parent, draw, command):
+    """Create a small clickable canvas with a white line-drawn icon."""
+    canvas = tk.Canvas(parent, width=ICON_SIZE, height=ICON_SIZE, bg=TOAST_BG,
+                       highlightthickness=0, bd=0, cursor="hand2")
+    draw(canvas)
+    canvas.bind("<ButtonRelease-1>", lambda e: command())
+    canvas.bind("<Enter>", lambda e: canvas.config(bg=ICON_HOVER_BG))
+    canvas.bind("<Leave>", lambda e: canvas.config(bg=TOAST_BG))
+    return canvas
+
+
 def show_toast(filepath, duration_ms=2000, position="bottom", thumbnail=False,
                image=None, message=None):
     """
     Show a small auto-dismissing notification banner.
     Clicking it opens the screenshot (if filepath given); it dismisses itself
-    after duration_ms.
+    after duration_ms. Hovering over the toast pauses the auto-dismiss timer.
+
+    Icons in the top-right corner open the containing folder, move the
+    screenshot to the Recycle Bin (both only when filepath is given), and
+    dismiss the toast.
 
     Args:
         filepath:    Full path to the saved screenshot, or None if not saved.
         duration_ms: How long to show it before auto-dismissing (milliseconds).
         position:    "bottom" or "top" of the screen.
-        image:       PIL Image to use for the thumbnail when filepath is None.
+        image:       PIL Image to use for the thumbnail (falls back to
+                     reading filepath if not given).
         message:     Override toast text.
     """
     root = tk.Tk()
     root.overrideredirect(True)        # no title bar / borders
     root.attributes("-topmost", True)  # always on top
     root.attributes("-alpha", 1.00)    # no transparency
+    root.config(bg=TOAST_BG)
 
     def open_and_dismiss():
         if filepath:
             os.startfile(filepath)
         root.destroy()
 
+    def open_folder_and_dismiss():
+        open_containing_folder(filepath)
+        root.destroy()
+
+    def delete_and_dismiss():
+        try:
+            move_to_recycle_bin(filepath)
+        except Exception as e:
+            btn.config(text=f"\u2716  Could not delete \u2014 {e}")
+            return
+        root.destroy()
+
     btn_kwargs = dict(
         command=open_and_dismiss,
-        bg="#1e1e1e",
-        fg="#ffffff",
+        bg=TOAST_BG,
+        fg=TOAST_FG,
         activebackground="#2d6a4f",
         activeforeground="#ffffff",
         font=("Segoe UI", 10),
@@ -201,14 +271,45 @@ def show_toast(filepath, duration_ms=2000, position="bottom", thumbnail=False,
     else:
         text = "\u2714  Screenshot copied to clipboard"
     if thumbnail:
-        img = Image.open(filepath) if filepath else image.copy()
+        # Prefer the in-memory image so the saved file isn't held open
+        # (which could block the delete button).
+        img = image.copy() if image is not None else Image.open(filepath)
         img.thumbnail((192, 192))
         photo = ImageTk.PhotoImage(img)
         btn = tk.Button(root, text=text, image=photo, compound="left", **btn_kwargs)
         btn.image = photo  # keep reference
     else:
         btn = tk.Button(root, text=text, **btn_kwargs)
-    btn.pack()
+    btn.grid(row=0, column=0, sticky="nsew")
+
+    # Icon row in the top-right corner.
+    icons = tk.Frame(root, bg=TOAST_BG)
+    icons.grid(row=0, column=1, sticky="ne", padx=(0, 6), pady=6)
+    if filepath:
+        _make_icon_button(icons, _draw_folder_icon, open_folder_and_dismiss).pack(side="left", padx=2)
+        _make_icon_button(icons, _draw_trash_icon, delete_and_dismiss).pack(side="left", padx=2)
+    _make_icon_button(icons, _draw_close_icon, root.destroy).pack(side="left", padx=2)
+
+    # Pause auto-dismiss while the pointer is over the toast, so there's time
+    # to reach the icons. Bindings on the root also fire for its child widgets.
+    timer = {"id": None}
+
+    def start_timer():
+        timer["id"] = root.after(duration_ms, root.destroy)
+
+    def pause_timer(_event):
+        if timer["id"] is not None:
+            root.after_cancel(timer["id"])
+            timer["id"] = None
+
+    def resume_timer(_event):
+        # Leave also fires when moving between child widgets; only restart
+        # once the pointer is actually outside the toast.
+        if timer["id"] is None and root.winfo_containing(*root.winfo_pointerxy()) is None:
+            start_timer()
+
+    root.bind("<Enter>", pause_timer)
+    root.bind("<Leave>", resume_timer)
 
     root.update_idletasks()            # compute widget size
 
@@ -222,7 +323,7 @@ def show_toast(filepath, duration_ms=2000, position="bottom", thumbnail=False,
 
     root.geometry(f"{win_w}x{win_h}+{x}+{y}")
 
-    root.after(duration_ms, root.destroy)
+    start_timer()
     root.mainloop()
 
 
@@ -345,9 +446,9 @@ if __name__ == "__main__":
         elif notification_mode in ("toast", "toast_thumbnail"):
             thumbnail = notification_mode == "toast_thumbnail"
             if saved_to and copy_to_clip:
-                show_toast(saved_to, thumbnail=thumbnail,
+                show_toast(saved_to, thumbnail=thumbnail, image=image,
                            message=f"\u2714  Saved & copied \u2014 {os.path.basename(saved_to)}")
             elif saved_to:
-                show_toast(saved_to, thumbnail=thumbnail)
+                show_toast(saved_to, thumbnail=thumbnail, image=image)
             else:
                 show_toast(None, thumbnail=thumbnail, image=image)
